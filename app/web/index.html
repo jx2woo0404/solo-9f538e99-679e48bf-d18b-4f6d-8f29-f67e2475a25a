@@ -38,6 +38,7 @@
           font-size:12px; font-weight:600; }
   .pill.running { background:#1d3a5f; color:#9cc2ff; }
   .pill.paused,.pill.preparing { background:#4a3a12; color:var(--warn); }
+  .pill.clearing { background:#4a1d24; color:var(--bad); }
   .pill.completed { background:#13402d; color:var(--ok); }
   .pill.idle { background:#2a3550; color:var(--muted); }
   .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
@@ -157,7 +158,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let lastEvent = "", pollTimer = null;
+let lastEvent = "", lastResetSig = "", pollTimer = null;
 
 async function api(path, opts={}) {
   const r = await fetch(path, opts);
@@ -259,8 +260,20 @@ function render(d) {
     if (d.last_error) pushLog("ERROR: " + d.last_error);
     lastEvent = d.last_event;
   }
-  const busy = st === "running" || st === "preparing";
-  ["btnStart","btnResume"].forEach(b=>$(b).disabled = busy);
+  if (d.reset) {
+    const sig = JSON.stringify(d.reset);
+    if (sig !== lastResetSig) {
+      pushLog(`清除进行中：已撤销 worker ${
+        (d.reset.revoked_workers||[]).join(", ") || "（暂无）"}，重试 ${
+        d.reset.attempts} 次`);
+      lastResetSig = sig;
+    }
+  } else {
+    lastResetSig = "";
+  }
+  const busy = st === "running" || st === "preparing" || st === "clearing";
+  ["btnStart","btnResume","btnPause","btnUpload","btnReset","btnWeights"]
+    .forEach(b=>$(b).disabled = busy);
 }
 
 function pushLog(line) {
@@ -283,10 +296,34 @@ $("btnResume").onclick = async()=>{ try{ await post("/api/resume");
 $("btnPause").onclick = async()=>{ try{ await post("/api/pause"); }
   catch(e){ pushLog("暂停失败: "+e.message); } poll(); };
 $("btnReset").onclick = async()=>{
-  if(!confirm("清除当前任务及其状态？")) return;
-  try{ await post("/api/reset"); location.reload(); }
-  catch(e){ pushLog("重置失败: "+e.message); } };
-$("btnWeights").onclick = ()=>{ window.location = "/api/weights"; };
+  if(!confirm("清除当前任务及其状态？将同时撤销两个 worker 的任务资格并删除旧权重。")) return;
+  try{
+    const r = await post("/api/reset");
+    pushLog("清除完成：" + (r.event || "task fully cleared"));
+  }
+  catch(e){ pushLog("清除失败（可重试，后台也会自动续做）: "+e.message); }
+  poll();
+};
+$("btnWeights").onclick = async()=>{
+  // Fetch first so a 404/409 (no weights / reset in progress) surfaces as a
+  // readable message instead of downloading an error page.
+  try {
+    const resp = await fetch("/api/weights");
+    if (!resp.ok) {
+      const t = await resp.text();
+      let msg; try { msg = JSON.parse(t).detail; } catch(e){ msg = t; }
+      pushLog("权重下载失败: " + (msg || resp.status));
+      return;
+    }
+    const blob = await resp.blob();
+    const name = (resp.headers.get("content-disposition") || "")
+      .match(/filename="?([^"]+)"?/)?.[1] || "weights.json";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  } catch(e){ pushLog("权重下载失败: " + e.message); }
+};
 $("btnDelay").onclick = async()=>{
   const s = parseFloat($("delay").value)||0;
   try{ await post("/api/workers/delay", {seconds:s});

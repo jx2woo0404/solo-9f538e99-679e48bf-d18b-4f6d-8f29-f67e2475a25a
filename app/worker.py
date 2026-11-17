@@ -3,8 +3,9 @@
 Each worker is deployed as its own container with its own persistent volume
 mounted at ``WORKER_DATA`` (default ``/data``). Durable files:
 
-* ``shard.json``  - the exclusive sample shard assigned to this worker
-* ``state.json``  - highest persisted ``{round, weights, momentum}``
+* ``shard.json``       - the exclusive sample shard assigned to this worker
+* ``state.json``       - highest persisted ``{round, weights, momentum}``
+* ``discarded.json``   - tombstones of task ids revoked via ``/discard``
 
 Fencing
 -------
@@ -12,6 +13,8 @@ Every round-protocol message carries ``task_id`` + ``gen`` (training-group
 generation). A worker only serves round traffic for the generation installed by
 ``/prepare``; messages from an older/unknown generation are rejected with 409,
 so a late message from a dead training group can never advance a new group.
+A task whose id appears in ``discarded.json`` is refused permanently (410),
+including after a process restart — task clearance is durable and retriable.
 
 Crash semantics
 ---------------
@@ -41,6 +44,12 @@ WORKER_ID = os.environ.get("WORKER_ID", "worker")
 DATA_DIR = os.environ.get("WORKER_DATA", "/data")
 SHARD_PATH = os.path.join(DATA_DIR, "shard.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
+# Durable tombstone list: task ids that have been explicitly cleared. A
+# tombstone survives process restarts (and container re-creation, the volume
+# being persistent) so a late message for a cleared task is rejected forever
+# and the worker can never resume serving an old task after a crash.
+TOMBSTONE_PATH = os.path.join(DATA_DIR, "discarded.json")
+TOMBSTONE_LIMIT = 16
 
 app = FastAPI(title=f"lr-worker-{WORKER_ID}")
 
@@ -56,10 +65,14 @@ class WorkerState:
         self.y: Optional[np.ndarray] = None
         self.delay_seconds: float = 0.0
         self.started_at: float = time.time()
+        self.discarded: list = []  # durable task tombstones
         self._load_durable()
 
     # ------------------------------------------------------------------ duraload
     def _load_durable(self) -> None:
+        doc = if_exists_read_json(TOMBSTONE_PATH)
+        if isinstance(doc, dict):
+            self.discarded = list(doc.get("discarded", []))
         shard = if_exists_read_json(SHARD_PATH)
         if shard:
             self.task_id = shard["task_id"]
@@ -71,7 +84,29 @@ class WorkerState:
             self.round = int(state["round"])
             self.w = np.asarray(state["w"], dtype=np.float64)
             self.v = np.asarray(state["v"], dtype=np.float64)
+        # Self-heal a crash that landed *after* the tombstone was persisted but
+        # before the shard/state cleanup finished: finish the discard now so a
+        # restart can never resurrect a task that was already revoked.
+        if self.task_id is not None and self.task_id in self.discarded:
+            self._wipe_task_files()
+            self.task_id, self.gen = None, None
+            self.round = 0
+            self.w = lrmath.zero_buffers()
+            self.v = lrmath.zero_buffers()
+            self.x_aug, self.y = None, None
         # gen intentionally stays None: a restarted worker must be re-prepared.
+
+    def _wipe_task_files(self) -> None:
+        for p in (SHARD_PATH, STATE_PATH):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+
+    def _persist_tombstones(self) -> None:
+        # Keep the list bounded: most recent ids first, older ones age out.
+        self.discarded = self.discarded[:TOMBSTONE_LIMIT]
+        atomic_write_json(TOMBSTONE_PATH, {"discarded": self.discarded})
 
     def _install_shard(self, rows: list) -> None:
         xs = np.asarray([r["x"] for r in rows], dtype=np.float64)
@@ -80,6 +115,11 @@ class WorkerState:
 
     # ------------------------------------------------------------------ guards
     def check_fence(self, task_id: str, gen: int) -> None:
+        # A tombstoned task has been cleared: every protocol message for it is
+        # permanently refused, regardless of generation.
+        if task_id in self.discarded:
+            raise HTTPException(status_code=410,
+                                detail="task has been discarded (tombstone)")
         if self.task_id is None or self.x_aug is None:
             raise HTTPException(status_code=410,
                                 detail="worker holds no task shard")
@@ -100,6 +140,11 @@ class WorkerState:
         if worker_id != WORKER_ID:
             raise HTTPException(status_code=400,
                                 detail=f"this worker is {WORKER_ID}")
+        if task_id in self.discarded:
+            # A tombstoned id must never be reused; the coordinator always
+            # mints fresh ids, so reaching here means a stale/replayed request.
+            raise HTTPException(status_code=410,
+                                detail="task id has been discarded")
         # New task (or re-creation): wipe all previous durable state.
         self.task_id = task_id
         self._install_shard(rows)
@@ -116,8 +161,36 @@ class WorkerState:
             "w": lrmath.to_list(self.w), "v": lrmath.to_list(self.v),
         })
 
+    def discard_task(self, task_id: str) -> Dict[str, Any]:
+        """Revoke a task's eligibility on this worker, durably.
+
+        The tombstone is persisted *first*, so a crash at any instant leaves a
+        state that converges on "fully cleared": after restart the durable
+        loader finishes removing any shard/state files still present. The call
+        is idempotent so an interrupted reset can be retried safely.
+        """
+        if task_id not in self.discarded:
+            self.discarded.insert(0, task_id)
+            self._persist_tombstones()
+        already_held_elsewhere = (
+            self.task_id is not None and self.task_id != task_id)
+        if self.task_id == task_id:
+            self._wipe_task_files()
+            self.task_id, self.gen = None, None
+            self.round = 0
+            self.w = lrmath.zero_buffers()
+            self.v = lrmath.zero_buffers()
+            self.x_aug, self.y = None, None
+        return {"worker_id": WORKER_ID, "discarded_task": task_id,
+                "holds_task": self.task_id,
+                "tombstones": list(self.discarded),
+                "already_gone": already_held_elsewhere}
+
     def prepare(self, task_id: str, gen: int, round_: int,
                 w: list, v: list) -> Dict[str, Any]:
+        if task_id in self.discarded:
+            raise HTTPException(status_code=410,
+                                detail="task has been discarded (tombstone)")
         if self.task_id != task_id:
             raise HTTPException(status_code=410, detail="task id mismatch")
         w_arr = np.asarray(w, dtype=np.float64)
@@ -203,6 +276,10 @@ class LoadIn(BaseModel):
     rows: list = Field(..., min_length=1)
 
 
+class DiscardIn(BaseModel):
+    task_id: str
+
+
 class PrepareIn(BaseModel):
     task_id: str
     gen: int
@@ -236,6 +313,7 @@ async def health() -> Dict[str, Any]:
         "task_id": STATE.task_id, "gen": STATE.gen,
         "round": STATE.round, "durable_round": STATE.round,
         "delay_seconds": STATE.delay_seconds,
+        "discarded": list(STATE.discarded),
         "uptime": round(time.time() - STATE.started_at, 3),
         "pid": os.getpid(),
     }
@@ -246,6 +324,14 @@ async def load(body: LoadIn) -> Dict[str, Any]:
     STATE.load_task(body.task_id, body.worker_id, body.rows)
     return {"worker_id": WORKER_ID, "task_id": STATE.task_id,
             "n": STATE.x_aug.shape[0], "round": STATE.round}
+
+
+@app.post("/discard")
+async def discard(body: DiscardIn) -> Dict[str, Any]:
+    # No generation fence AND no injected delay: task revocation must get
+    # through even while a fault drill is slowing round traffic, otherwise a
+    # reset could never converge.
+    return STATE.discard_task(body.task_id)
 
 
 @app.post("/prepare")

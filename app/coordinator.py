@@ -14,7 +14,13 @@ Responsibilities
 * Fence every round message with ``task_id`` + ``gen`` so late messages from a
   previous training group can never advance a new group.
 * Keep a downloadable weight artifact that only ever reflects confirmed
-  rounds; a failed save leaves the previous complete artifact in place.
+  rounds; downloads stream one immutable per-round snapshot, and a failed save
+  leaves the previous complete artifact in place.
+* Clear tasks with a crash-safe two-phase protocol: a durable reset marker
+  first blocks every old-task operation, both workers then persist tombstones
+  revoking the task, and only afterwards are local job/status/weight files
+  removed; any interruption (dead worker, coordinator restart) resumes to a
+  full clearance rather than a split web/worker state.
 """
 
 from __future__ import annotations
@@ -22,8 +28,8 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
-import json
 import os
+import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -32,7 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import lrmath
@@ -42,6 +48,11 @@ from storage import (atomic_write_json, exists,
 DATA_DIR = os.environ.get("COORD_DATA", "/data")
 JOB_PATH = os.path.join(DATA_DIR, "job.json")
 STATUS_PATH = os.path.join(DATA_DIR, "status.json")
+# Durable "reset in progress" marker. Its existence is the single source of
+# truth that a task clearance has started; every restart resumes it, so the
+# cluster can only ever end up in one of two states: the old task fully usable
+# again, or fully cleared everywhere (never "web empty, workers still serving").
+RESET_PATH = os.path.join(DATA_DIR, "reset.json")
 WEIGHTS_DIR = os.path.join(DATA_DIR, "weights")
 LATEST_WEIGHTS = os.path.join(WEIGHTS_DIR, "weights_latest.json")
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -61,8 +72,11 @@ class Ctx:
     def __init__(self) -> None:
         self.job: Optional[Dict[str, Any]] = None
         self.status: Optional[Dict[str, Any]] = None
+        self.reset: Optional[Dict[str, Any]] = None
         self.task: Optional[asyncio.Task] = None
+        self.reset_task: Optional[asyncio.Task] = None
         self.client: Optional[httpx.AsyncClient] = None
+        self.reset_lock = asyncio.Lock()
         self.worker_live: Dict[str, bool] = {k: False for k in WORKERS}
 
 
@@ -86,6 +100,9 @@ def save_status(status: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def require_job() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    if reset_pending():
+        raise HTTPException(409, "a task reset is in progress; wait for it "
+                                 "to finish before any task operation")
     if CTX.job is None or CTX.status is None:
         raise HTTPException(404, "no training task yet; upload a CSV first")
     return CTX.job, CTX.status
@@ -151,12 +168,15 @@ def parse_csv(raw: bytes) -> Tuple[np.ndarray, np.ndarray]:
 
 # ============================================================ weight artifacts
 def write_weights_artifact(round_: int, w: List[float], v: List[float],
-                           loss: float) -> None:
+                           loss: float) -> bool:
     """Publish weights for a confirmed round.
 
     Writes a new immutable file and atomically swaps the 'latest' pointer.
-    If anything fails, the previous complete artifact stays untouched because
-    the swap is the very last step and itself atomic.
+    The immutable per-round file is fully written (temp + fsync + atomic
+    rename) before the pointer is touched, so a failure at any point leaves
+    the previous complete artifact as both files. Returns ``False`` instead
+    of raising when the publish could not be completed, so the training loop
+    can keep the last good artifact and retry the export later.
     """
     payload = {
         "round": round_, "confirmed_round": round_, "loss": loss,
@@ -164,9 +184,44 @@ def write_weights_artifact(round_: int, w: List[float], v: List[float],
         "momentum": {"v_bias": v[0], "v1": v[1], "v2": v[2]},
         "saved_at": now_ms(),
     }
-    named = os.path.join(WEIGHTS_DIR, f"weights_round_{round_:04d}.json")
-    atomic_write_json(named, payload)
-    atomic_write_json(LATEST_WEIGHTS, payload)
+    try:
+        named = os.path.join(WEIGHTS_DIR,
+                             f"weights_round_{round_:04d}.json")
+        atomic_write_json(named, payload)
+        atomic_write_json(LATEST_WEIGHTS, payload)
+    except OSError:
+        return False
+    return True
+
+
+def backfill_weights_artifacts(job: Dict[str, Any],
+                               status: Dict[str, Any]) -> None:
+    """Recreate any weight artifact whose publish previously failed.
+
+    The numeric trajectory itself is fully determined by the input data and
+    the fixed hyper-parameters (no RNG), so an export-only failure can be
+    reconstructed bit-for-bit from the single-process reference trajectory.
+    The previously published complete artifacts stay in place throughout.
+    """
+    x = np.asarray(job["x"], dtype=np.float64)
+    y = np.asarray(job["y"], dtype=np.float64)
+    ws, vs, losses = lrmath.reference_train(x, y, int(job["rounds"]))
+    confirmed = int(status["confirmed_round"])
+    for rnd in range(0, confirmed + 1):
+        named = os.path.join(WEIGHTS_DIR,
+                             f"weights_round_{rnd:04d}.json")
+        if exists(named):
+            continue
+        ok = write_weights_artifact(
+            rnd, lrmath.to_list(ws[rnd]), lrmath.to_list(vs[rnd]),
+            losses[rnd])
+        if not ok:
+            return  # still failing: last good artifact remains available
+    # Re-point 'latest' at the immutable artifact of the confirmed round.
+    target = os.path.join(WEIGHTS_DIR,
+                          f"weights_round_{confirmed:04d}.json")
+    if exists(target):
+        atomic_write_json(LATEST_WEIGHTS, read_json(target))
 
 
 # ============================================================ worker messaging
@@ -280,11 +335,29 @@ async def run_training() -> None:
             st["running_round"] = None
             st["last_event"] = f"round {rnd}: confirmed (both sides persisted)"
             save_status(st)                     # durable confirmation first
-            write_weights_artifact(rnd, st["w"], st["v"], loss)  # then export
+            # Export is best-effort: a publish failure must never lose or
+            # corrupt the previous complete artifact. The confirmed round
+            # remains durable in status.json and the export is retried later.
+            if not write_weights_artifact(rnd, st["w"], st["v"], loss):
+                st = dict(st)
+                st["weight_publish_error"] = (
+                    f"round {rnd}: weight artifact publish failed; "
+                    "previous complete artifact retained, retry pending")
+                save_status(st)
 
+        backfill_weights_artifacts(job, st)
         st["status"] = "completed"
         st["running_round"] = None
-        st["last_event"] = f"all {total_rounds} rounds confirmed"
+        if exists(LATEST_WEIGHTS):
+            latest = read_json(LATEST_WEIGHTS)
+            st["last_event"] = (
+                f"all {total_rounds} rounds confirmed; "
+                f"weights published through round {latest['confirmed_round']}")
+            st.pop("weight_publish_error", None)
+        else:
+            st["last_event"] = (
+                f"all {total_rounds} rounds confirmed; weight artifact "
+                "unavailable due to storage failure (progress retained)")
         save_status(st)
     except Exception as exc:  # noqa: BLE001 - any worker failure pauses group
         st["status"] = "paused"
@@ -301,6 +374,117 @@ def ensure_not_busy() -> None:
         raise HTTPException(409, "a round is currently in progress")
 
 
+def reset_pending() -> bool:
+    return CTX.reset is not None
+
+
+def ensure_no_reset_in_progress() -> None:
+    if reset_pending():
+        raise HTTPException(
+            409, "a task reset is in progress; it will finish before any "
+                 "new task can be created")
+
+
+# ============================================================ task reset
+async def _revoke_on_workers(task_id: str) -> Dict[str, Any]:
+    """Ask both workers to tombstone the task. Idempotent and tolerant:
+
+    * an HTTP success means the worker has *durably* revoked the task;
+    * a connection/timeout failure is reported so the caller can retry;
+    * a 4xx/5xx response is likewise reported (the call is safe to repeat).
+    """
+    async def one(wid: str) -> Tuple[str, Dict[str, Any]]:
+        res = await worker_call(wid, "/discard",
+                                {"task_id": task_id}, tolerate=True)
+        return wid, res
+
+    results = await asyncio.gather(*(one(w) for w in WORKERS))
+    return dict(results)
+
+
+def _workers_revoked(revoked: Dict[str, Any]) -> bool:
+    for wid in WORKERS:
+        res = revoked.get(wid, {})
+        if "_error" in res or res.get("discarded_task") is None:
+            return False
+    return True
+
+
+async def run_reset() -> Dict[str, Any]:
+    """Drive a reset to completion. Crash-safe and idempotent.
+
+    Phase 1 (durable marker): while it exists the web API refuses every
+    task operation and weight download, so the UI can never expose an empty
+    task while workers still serve the old one.
+    Phase 2 (revocation): both workers durably tombstone the task; retried
+    forever (with back-off) until every reachable worker has acknowledged.
+    Phase 3 (local wipe): only after revocation, the coordinator removes its
+    own job/status/weights; the marker is deleted last, so an interrupted
+    wipe simply re-runs after restart instead of resurrecting anything.
+    """
+    async with CTX.reset_lock:
+        marker = CTX.reset
+        if marker is None:
+            raise HTTPException(409, "no reset in progress")
+        task_id = marker["task_id"]
+
+        revoked = dict(marker.get("revoked", {}))
+        while not _workers_revoked(revoked):
+            fresh = await _revoke_on_workers(task_id)
+            for wid, res in fresh.items():
+                if "_error" not in res and res.get("discarded_task"):
+                    revoked[wid] = res
+            marker["revoked"] = revoked
+            marker["attempts"] = int(marker.get("attempts", 0)) + 1
+            marker["updated_at"] = now_ms()
+            atomic_write_json(RESET_PATH, marker)
+            CTX.reset = marker
+            if not _workers_revoked(revoked):
+                await asyncio.sleep(
+                    min(2.0 * (1 + marker["attempts"] // 3), 10.0))
+
+        # All workers have durably revoked the task: wipe local state.
+        for p in (JOB_PATH, STATUS_PATH):
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+        # Old weight artifacts must no longer be requestable. Recreate the
+        # directory so only future tasks can populate it.
+        if os.path.isdir(WEIGHTS_DIR):
+            shutil.rmtree(WEIGHTS_DIR)
+        os.makedirs(WEIGHTS_DIR, exist_ok=True)
+        try:
+            os.unlink(RESET_PATH)
+        except FileNotFoundError:
+            pass
+        CTX.job = None
+        CTX.status = None
+        CTX.reset = None
+        if CTX.task:
+            CTX.task.cancel()
+            CTX.task = None
+        return {"ok": True, "event": "task fully cleared",
+                "task_id": task_id}
+
+
+async def _resume_reset_safely() -> None:
+    """Background driver used after a coordinator restart. Never raises:
+    a transient failure just schedules another attempt via run_reset's own
+    retry loop, and unexpected errors are logged into the marker's status."""
+    try:
+        await run_reset()
+    except asyncio.CancelledError:  # pragma: no cover - shutdown
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if CTX.reset is not None:
+            CTX.reset["last_error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                atomic_write_json(RESET_PATH, CTX.reset)
+            except OSError:
+                pass
+
+
 # ============================================================ API: schemas
 class DelayIn(BaseModel):
     seconds: float = Field(..., ge=0, le=120)
@@ -313,7 +497,20 @@ async def lifespan(app: FastAPI):
     CTX.client = httpx.AsyncClient()
     CTX.job = if_exists_read_json(JOB_PATH)
     CTX.status = if_exists_read_json(STATUS_PATH)
-    if CTX.status is not None and CTX.status["status"] == "running":
+    CTX.reset = if_exists_read_json(RESET_PATH)
+    if CTX.reset is not None:
+        # A previous coordinator process (or a worker) went away mid-reset.
+        # The durable marker makes the intended outcome unambiguous: resume
+        # the same clearance in the background until it is fully complete.
+        CTX.reset.setdefault("revoked", {})
+        if CTX.status is not None:
+            CTX.status["status"] = "clearing"
+            CTX.status["running_round"] = None
+            CTX.status["last_event"] = (
+                "coordinator restarted while a reset was in progress; "
+                "resuming the clearance to completion")
+        CTX.reset_task = asyncio.create_task(_resume_reset_safely())
+    elif CTX.status is not None and CTX.status["status"] == "running":
         # Coordinator died mid-round: nothing after the last confirmed round
         # may count. Mark paused; the next resume re-prepares both workers.
         CTX.status["status"] = "paused"
@@ -325,6 +522,8 @@ async def lifespan(app: FastAPI):
     yield
     if CTX.task:
         CTX.task.cancel()
+    if CTX.reset_task:
+        CTX.reset_task.cancel()
     await CTX.client.aclose()
 
 
@@ -344,14 +543,27 @@ async def status() -> JSONResponse:
     out: Dict[str, Any] = {"workers": {h["worker_id"]: h for h in health}}
     if CTX.status:
         out.update(CTX.status)
+    if CTX.reset is not None:
+        # The marker outranks any stale in-memory status: while a reset is
+        # pending the web view shows the task as being cleared.
+        out["status"] = "clearing"
+        out["reset"] = {
+            "task_id": CTX.reset["task_id"],
+            "attempts": CTX.reset.get("attempts", 0),
+            "revoked_workers": sorted(
+                w for w, r in CTX.reset.get("revoked", {}).items()
+                if "_error" not in r and r.get("discarded_task")),
+        }
+        out["running_round"] = None
     out["worker_live"] = CTX.worker_live
-    out["weights_available"] = exists(LATEST_WEIGHTS)
+    out["weights_available"] = (not reset_pending()) and exists(LATEST_WEIGHTS)
     return JSONResponse(out)
 
 
 @app.post("/api/job")
 async def create_job(file: UploadFile = File(...),
                      rounds: int = 10) -> JSONResponse:
+    ensure_no_reset_in_progress()
     if not (1 <= rounds <= 100):
         raise HTTPException(400, "rounds must be in [1,100]")
     if CTX.status and CTX.status["status"] not in ("completed",):
@@ -395,7 +607,11 @@ async def create_job(file: UploadFile = File(...),
         "last_error": None, "created_at": now_ms(),
     }
     save_status(status_doc)
-    write_weights_artifact(0, zero, zero, status_doc["loss_history"][0]["loss"])
+    if not write_weights_artifact(
+            0, zero, zero, status_doc["loss_history"][0]["loss"]):
+        status_doc["weight_publish_error"] = (
+            "round 0: weight artifact publish failed; export retry pending")
+        save_status(status_doc)
 
     # Push the mutually-exclusive shards to the two independent processes.
     results = await asyncio.gather(*(
@@ -477,19 +693,71 @@ async def pause() -> JSONResponse:
 
 @app.post("/api/reset")
 async def reset() -> JSONResponse:
+    """Clear the current task everywhere, durably.
+
+    A reset is a two-phase, restart-safe operation rather than a local file
+    unlink: first both workers durably revoke the task (tombstone), then the
+    coordinator removes its own job/status/weight artifacts. If a worker is
+    unreachable or the coordinator restarts, the durable reset marker drives
+    an automatic retry, so the outcome is always either the old task still
+    fully usable or a complete clearance — never a split state.
+    """
+    if CTX.reset is not None:
+        # Idempotent re-invocation while a clearance is still pending: the
+        # background task owns the marker. If every worker has already
+        # acknowledged, finish the local wipe inline; otherwise just confirm
+        # acceptance. Every step of the reset is idempotent, so re-POSTing is
+        # always safe and is the documented retry mechanism.
+        if _workers_revoked(CTX.reset.get("revoked", {})):
+            return JSONResponse(await run_reset())
+        return JSONResponse(
+            {"ok": True, "event": "reset already in progress",
+             "task_id": CTX.reset["task_id"], "status": "clearing"},
+            status_code=202)
     ensure_not_busy()
-    for p in (JOB_PATH, STATUS_PATH):
-        try:
-            os.unlink(p)
-        except FileNotFoundError:
-            pass
-    CTX.job = None
-    CTX.status = None
-    return JSONResponse({"ok": True, "event": "task cleared"})
+    if CTX.job is None or CTX.status is None:
+        return JSONResponse({"ok": True, "event": "no task to clear"})
+    task_id = CTX.job["task_id"]
+    if CTX.task:
+        CTX.task.cancel()
+        CTX.task = None
+    marker = {"task_id": task_id, "started_at": now_ms(),
+              "updated_at": now_ms(), "attempts": 0, "revoked": {}}
+    # Marker first: from this instant every API reflects "clearing" and no
+    # old weight can be downloaded, even if the process dies immediately.
+    atomic_write_json(RESET_PATH, marker)
+    CTX.reset = marker
+    CTX.status = {**CTX.status, "status": "clearing",
+                  "running_round": None,
+                  "last_event": "reset started: revoking the task on workers"}
+    save_status(CTX.status)
+
+    # Try one revocation round inline so the common case (both workers
+    # healthy) completes immediately and returns 200. If any worker is
+    # unreachable the durable marker drives a background retry loop instead
+    # of hanging the web request; the response is then 202 and clients watch
+    # /api/status (or simply re-POST) until the clearance converges.
+    first = await _revoke_on_workers(task_id)
+    revoked = {wid: res for wid, res in first.items()
+               if "_error" not in res and res.get("discarded_task")}
+    marker["revoked"] = revoked
+    marker["attempts"] = 1
+    marker["updated_at"] = now_ms()
+    atomic_write_json(RESET_PATH, marker)
+    CTX.reset = marker
+    if not _workers_revoked(revoked):
+        CTX.reset_task = asyncio.create_task(_resume_reset_safely())
+        return JSONResponse(
+            {"ok": True, "event": "reset started; a worker is unreachable, "
+                                  "revocation will retry in the background",
+             "task_id": task_id, "status": "clearing"},
+            status_code=202)
+    return JSONResponse(await run_reset())
 
 
 @app.post("/api/workers/{worker_id}/delay")
 async def set_worker_delay(worker_id: str, body: DelayIn) -> JSONResponse:
+    ensure_no_reset_in_progress()
     if worker_id not in WORKERS:
         raise HTTPException(404, "unknown worker")
     res = await worker_call(worker_id, "/delay",
@@ -499,6 +767,7 @@ async def set_worker_delay(worker_id: str, body: DelayIn) -> JSONResponse:
 
 @app.post("/api/workers/delay")
 async def set_both_delay(body: DelayIn) -> JSONResponse:
+    ensure_no_reset_in_progress()
     results = await asyncio.gather(*(
         worker_call(w, "/delay", {"seconds": body.seconds}, tolerate=True)
         for w in WORKERS))
@@ -507,6 +776,7 @@ async def set_both_delay(body: DelayIn) -> JSONResponse:
 
 @app.post("/api/workers/{worker_id}/kill")
 async def kill_worker(worker_id: str) -> JSONResponse:
+    ensure_no_reset_in_progress()
     if worker_id not in WORKERS:
         raise HTTPException(404, "unknown worker")
     # Fire-and-forget SIGKILL. The in-flight round (if any) fails and the group
@@ -519,16 +789,60 @@ async def kill_worker(worker_id: str) -> JSONResponse:
 
 
 @app.get("/api/weights")
-async def download_weights() -> FileResponse:
+async def download_weights() -> StreamingResponse:
+    if reset_pending():
+        # While a reset is pending the old task's artifacts must not be
+        # requestable, even before the local wipe phase has run.
+        raise HTTPException(409, "task reset in progress; weights revoked")
     if not exists(LATEST_WEIGHTS):
         raise HTTPException(404, "no confirmed weights yet")
     doc = read_json(LATEST_WEIGHTS)
     # The artifact only ever contains a fully confirmed round.
     if CTX.status and doc["confirmed_round"] > CTX.status["confirmed_round"]:
         raise HTTPException(409, "weight artifact ahead of confirmed state")
-    return FileResponse(
-        LATEST_WEIGHTS, media_type="application/json",
-        filename=f"weights_round_{doc['confirmed_round']:04d}.json")
+    round_ = int(doc["confirmed_round"])
+    # Pin the *immutable* per-round artifact, not the mutable 'latest'
+    # pointer: a confirmation landing while this request is in flight must
+    # not swap the file underneath the download (which previously could
+    # produce a round-3 filename carrying round-4 contents).
+    immutable = os.path.join(WEIGHTS_DIR,
+                             f"weights_round_{round_:04d}.json")
+    if not exists(immutable):
+        raise HTTPException(503, "weight artifact temporarily inconsistent; "
+                                 "the previous complete artifact remains "
+                                 "available on retry")
+    pinned = read_json(immutable)
+    # The immutable file and the pointer must describe the SAME confirmed
+    # round and identical numeric content (saved_at may differ after a
+    # backfill; round/weights/momentum may not).
+    for key in ("confirmed_round", "round", "weights", "momentum", "loss"):
+        if pinned.get(key) != doc.get(key):
+            raise HTTPException(503, "weight artifact temporarily "
+                                     "inconsistent; retry for the last "
+                                     "complete artifact")
+    fh = open(immutable, "rb")  # closed by StreamingResponse after streaming
+    try:
+        size = os.fstat(fh.fileno()).st_size
+    except OSError:
+        fh.close()
+        raise
+
+    def _iter():
+        try:
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            fh.close()
+
+    filename = f"weights_round_{round_:04d}.json"
+    return StreamingResponse(
+        _iter(), media_type="application/json",
+        headers={"content-length": str(size),
+                 "content-disposition":
+                     f'attachment; filename="{filename}"'})
 
 
 @app.get("/api/reference")

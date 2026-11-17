@@ -39,7 +39,9 @@ docker compose up --build
    * **人工延迟**：对每个进程的 `prepare/gradient/commit` 响应加 0～120 秒延迟；
    * **强杀 worker1/worker2（SIGKILL）**：容器入口守护自动重启该进程。
 5. 进程退出后整组自动 **paused**；点 **故障后恢复（Resume）** 继续。
-6. **下载已确认权重**：只对应最后已确认轮（`weights_latest.json`）。
+6. **清除当前任务（Reset）**：两阶段、崩溃安全的撤销流程，见 4.5。
+7. **下载已确认权重**：对应某一已确认轮的不可变快照（`weights_latest.json`
+   只是指针，实际下发 `weights_round_XXXX.json`），见 4.4。
 
 ## 4. 容错与一致性协议（为什么恢复后数值一致）
 
@@ -66,6 +68,37 @@ docker compose up --build
   看到上一完整版本或新版本，不会看到半写文件。
 * 权重每轮先写不可变文件 `weights_round_XXXX.json`，最后原子切换 `weights_latest.json`；
   保存失败时上一完整轮工件保持不变，下载内容永远只对应已确认轮。
+* **下载即快照**：`/api/weights` 先读指针确定轮次，再打开该轮的**不可变文件**并固定
+  文件描述符后流式返回，响应头里的文件名与载荷的轮次/参数/动量属于同一份工件；确认
+  下一轮时即使替换了指针，已受理的下载仍完整交付受理时那份文件，不会出现“文件名是
+  第 3 轮、内容是第 4 轮”。
+* 发布失败（如目录只读导致 `OSError`）不会中断训练：确认照常落盘到 `status.json`，
+  训练结束时按确定性参考轨迹（无随机数）把缺失的每轮工件**逐位重建**，重建期间旧工件
+  始终可用。
+
+### 4.5 任务清除（Reset）的两阶段撤销协议
+旧实现只删除协调者本地文件，导致网页已清空而 worker 仍受理旧任务、旧权重仍可下载。
+现在的清除流程：
+
+1. **先落盘清除标记 `reset.json`**：标记存在期间，所有任务操作与权重下载一律 409/404
+   拒绝，网页状态显示 `clearing`，因此不会出现“网页空、worker 还在跑旧任务”的分裂态。
+2. **撤销两侧 worker 的操作资格**：协调者向两个 worker 发 `/discard`，worker 先把
+   `task_id` 写入持久化墓碑 `discarded.json`，再删除自己的 `shard.json/state.json`。
+   墓碑随卷持久化，worker 重启后仍永久拒绝该任务的任何消息（410），也拒绝为该
+   `task_id` 重新 `/load` 或 `/prepare`。
+3. **最后清理协调者本地**：仅当两个 worker 都已持久撤销后，才删除 `job.json`、
+   `status.json` 与整个 `weights/` 目录，并最后删除清除标记。
+
+崩溃/失联语义：
+
+* 任一 worker 失联：该 worker 的撤销带退避无限重试，`POST /api/reset` 立即返回 202，
+  后台继续；worker 恢复后自动完成撤销。重置可重复 POST，所有步骤幂等。
+* 协调者在清除中途退出：重启 lifespan 发现 `reset.json` 即后台续做同一清除，结局只能是
+  “旧任务仍完整可用”或“三侧全部清空”，不会停在中间态。
+* worker 在墓碑写入后、文件清理前被杀：重启时持久化加载逻辑自检并补完清理
+  （tombstone 与残留 shard 同存时以墓碑为准）。
+* 清除完成后上传新任务会生成全新 `task_id`；旧任务的迟到消息因墓碑 + 代际围栏被
+  410/409 拒绝，无法影响新训练。
 
 ## 5. 故障演练
 
@@ -96,6 +129,10 @@ python -m pytest tests/ -q
 * `tests/test_integration.py`：拉起 3 个真实 uvicorn 进程，覆盖
   干净训练一致、worker 强杀恢复、协调者轮中重启、全集群重启、旧代消息围栏、
   commit 幂等去重、`/prepare` 回滚、CSV 校验、仅确认轮可下载权重。
+* `tests/test_reset_and_weights.py`：清除全链路（worker 墓碑持久化与重启后拒绝、
+  worker 失联重试、协调者重启续做未完成清除、清除后旧消息不影响新任务）、
+  下载快照一致性（文件名/轮次/参数/动量同属一份不可变工件）、
+  权重发布失败保留旧工件并在恢复后逐位重建。
 
 ## 7. 目录结构
 
@@ -103,11 +140,11 @@ python -m pytest tests/ -q
 app/
   lrmath.py        # 纯 NumPy 逻辑回归数学（float64，无随机数）
   storage.py       # 原子/崩溃安全 JSON 持久化
-  worker.py        # 独立训练进程：分片、围栏、幂等提交、强杀/延迟
-  coordinator.py   # FastAPI 网页与编排：状态机、确认、权重工件
+  worker.py        # 独立训练进程：分片、围栏、幂等提交、墓碑撤销、强杀/延迟
+  coordinator.py   # FastAPI 网页与编排：状态机、确认、权重工件、两阶段清除
   web/index.html   # 单文件操作网页（无外部 CDN）
   entrypoint-*.sh  # 容器入口（worker 含 SIGKILL 后重生守护）
-tests/             # 单元 + 端到端故障注入测试
+tests/             # 单元 + 端到端故障注入测试（含清除/下载故障链）
 docker-compose.yml # 三服务 + 三个独立持久卷 + 健康检查
 Dockerfile
 ```
